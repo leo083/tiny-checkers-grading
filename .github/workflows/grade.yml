@@ -60,6 +60,10 @@ jobs:
           repository: ${{ inputs.engine_repo }}
           ref: ${{ inputs.engine_ref }}
           path: bot
+          # grade-local git-fetches the bot's parent commit (v6 c6115dd)
+          # from this clone; a shallow checkout lacks it, so fetch full
+          # history (run #2 failed exactly there, 2026-12-05).
+          fetch-depth: 0
 
       - name: Check engine size
         run: |
@@ -104,8 +108,13 @@ jobs:
           EOF
 
       - name: Grade (docker driver)
+        # Do NOT pipe through tee: a pipeline's exit code is tee's, which
+        # masks a grade-local failure (run #2 showed Success with no scores).
         run: |
-          node kit/cli/makefun.mjs grade-local --kit kit --bot bot --driver docker --instances "${{ inputs.instances }}" --save results 2>&1 | tee grade.log
+          node kit/cli/makefun.mjs grade-local --kit kit --bot bot --driver docker --instances "${{ inputs.instances }}" --save results > grade.log 2>&1
+          rc=$?
+          cat grade.log
+          exit $rc
 
       - name: Summarize scores
         if: always()
