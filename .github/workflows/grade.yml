@@ -1,0 +1,132 @@
+name: grade
+
+# Grade a tiny-checkers engine on GitHub-hosted runners (free on public repos:
+# ubuntu-latest = 4 vCPU / 16 GB, 20 concurrent jobs, 6 h max per job).
+# Each matrix job runs an independent set of practice trials against the
+# CURRENT kit, so N trial jobs run in parallel instead of one after another.
+# This workflow NEVER submits anything to make.fun; it only grades locally.
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_repo:
+        description: Engine repo to grade (owner/repo)
+        default: leo083/tiny-checkers-4kb
+        required: true
+      engine_ref:
+        description: Ref (branch, tag or commit) of the engine repo
+        default: main
+        required: true
+      trials:
+        description: Parallel trial jobs (1-20)
+        default: "2"
+        required: true
+      instances:
+        description: Practice instances per trial job
+        default: "2"
+        required: true
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      trials: ${{ steps.set.outputs.trials }}
+    steps:
+      - id: set
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          try:
+              n = int("${{ inputs.trials }}")
+          except ValueError:
+              n = 2
+          n = max(1, min(20, n))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("trials=" + json.dumps(list(range(n))) + "\n")
+          EOF
+
+  grade:
+    needs: matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: ${{ fromJSON(needs.matrix.outputs.trials) }}
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.engine_repo }}
+          ref: ${{ inputs.engine_ref }}
+          path: bot
+
+      - name: Check engine size
+        run: |
+          test -f bot/main.py
+          sz=$(wc -c < bot/main.py)
+          echo "main.py: $sz bytes (limit 4096)"
+          [ "$sz" -le 4096 ]
+
+      - name: Set up Node 26
+        uses: actions/setup-node@v4
+        with:
+          # The server grader runs node v26.13.1 (named in the kit's
+          # harness_version); pinning 26 keeps result_sha256 comparable.
+          node-version: "26"
+
+      - name: Download current kit
+        run: |
+          curl -sSL --max-time 300 -o kit.tar.gz https://make.fun/c/tiny-checkers-01-run-20261201/kit
+          mkdir kit && tar -xzf kit.tar.gz -C kit --strip-components=1
+
+      - name: Verify kit download
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, pathlib
+          tar = pathlib.Path("kit.tar.gz")
+          kit = json.loads(pathlib.Path("kit/kit.json").read_text())
+          want = kit["bundle_sha256"]
+          got = hashlib.sha256(tar.read_bytes()).hexdigest()
+          assert got == want, f"tarball sha mismatch: {got} != {want}"
+          bad = []
+          for f in kit["files"]:
+              p = pathlib.Path("kit") / f["path"]
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              if h != f["sha256"] or p.stat().st_size != f["size"]:
+                  bad.append(f["path"])
+          assert not bad, f"kit file mismatches: {bad}"
+          print(f"kit OK: {len(kit['files'])} files, bundle {want[:12]}...")
+          EOF
+
+      - name: Grade (docker driver)
+        run: |
+          node kit/cli/makefun.mjs grade-local --kit kit --bot bot --driver docker --instances "${{ inputs.instances }}" --save results 2>&1 | tee grade.log
+
+      - name: Summarize scores
+        if: always()
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          p = pathlib.Path("results/summary.json")
+          if not p.exists():
+              print("grade did not produce results/summary.json — see grade.log")
+          else:
+              d = json.loads(p.read_text())
+              print(f"status: {d['status']} (valid={d['valid']})")
+              for t in d["result"]["performance"]["trials"]:
+                  s = t["scores"]
+                  print(f"trial {t['index']}: Elo {s['elo']} — {s['wins']}W / {s['draws']}D / {s['losses']}L")
+              agg = d["result"]["performance"]["scores"]
+              if agg:
+                  print(f"mean Elo: {agg.get('elo')}")
+          EOF
+
+      - name: Upload trial results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trial-${{ matrix.trial }}
+          path: |
+            results/
+            grade.log
